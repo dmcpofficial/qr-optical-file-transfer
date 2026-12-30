@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Optical QR Receiver</title>
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: #0f172a; color: #f8fafc; text-align: center;
+            height: 100vh; height: 100dvh; overflow: hidden;
+        }
+        #startScreen {
+            position: fixed; inset: 0; display: flex;
+            flex-direction: column; align-items: center; justify-content: center;
+            background: linear-gradient(135deg, #1e293b, #0f172a); z-index: 10;
+            padding: 24px;
+        }
+        #startScreen h1 { margin-bottom: 12px; font-size: 24px; }
+        #startScreen p { margin-bottom: 32px; color: #94a3b8; font-size: 14px; max-width: 320px; }
+        #startBtn {
+            padding: 16px 32px; font-size: 18px; font-weight: 600;
+            border: none; border-radius: 12px; background: #38bdf8; color: #0f172a;
+            cursor: pointer; transition: transform 0.2s;
+        }
+        #startBtn:active { transform: scale(0.95); }
+        #videoContainer {
+            position: fixed; inset: 0; display: none;
+            background: #000;
+        }
+        #video {
+            width: 100%; height: 100%; object-fit: cover;
+        }
+        #hud {
+            position: fixed; top: 16px; left: 16px; right: 16px;
+            background: rgba(15, 23, 42, 0.75); padding: 12px 16px; border-radius: 12px;
+            font-size: 14px; font-weight: 600; backdrop-filter: blur(8px);
+            display: none; z-index: 5; border: 1px solid rgba(255,255,255,0.1);
+        }
+        #status {
+            position: fixed; bottom: 32px; left: 16px; right: 16px;
+            background: rgba(15, 23, 42, 0.85); padding: 16px; border-radius: 12px;
+            font-size: 16px; font-weight: 600; display: none; z-index: 5;
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        #status.success {
+            background: rgba(34, 197, 94, 0.9) !important;
+            border-color: rgba(34, 197, 94, 1) !important;
+        }
+        #restartBtn {
+            margin-top: 12px; padding: 10px 20px; font-size: 14px;
+            border: none; border-radius: 8px; background: #fff; color: #0f172a;
+            cursor: pointer; font-weight: 600; display: none;
+        }
+    </style>
+</head>
+<body>
+    <div id="startScreen">
+        <h1>Optical QR Receiver</h1>
+        <p>Point your camera at the sender's QR code stream to transfer files over light</p>
+        <button id="startBtn">Start Scanner</button>
+    </div>
+
+    <div id="videoContainer">
+        <video id="video" playsinline autoplay muted></video>
+    </div>
+
+    <div id="hud">Fountain Solver: 0 / 0 (0%)</div>
+    <div id="status"></div>
+    <button id="restartBtn">Scan Another File</button>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.imageSmoothingEnabled = false;
+        let roiSize = 0;
+        let roiSx = 0;
+        let roiSy = 0;
+        const startBtn = document.getElementById('startBtn');
+        const startScreen = document.getElementById('startScreen');
+        const videoContainer = document.getElementById('videoContainer');
+        const hud = document.getElementById('hud');
+        const status = document.getElementById('status');
+        const restartBtn = document.getElementById('restartBtn');
+
+        let stream = null;
+        let animFrameId = null;
+        let solver = null;
+        let totalK = 0;
+        let filename = 'downloaded_file';
+        let isRunning = false;
+        let rgbFallbackEnabled = false;
+        let reusableChannels = null;
+
+        class FountainSolver {
+            constructor(totalK) {
+                this.k = totalK;
+                this.solved = new Map();
+                this.equations = [];
+            }
+
+            isComplete() {
+                return this.solved.size === this.k;
+            }
+
+            addPacket(indicesSet, data) {
+                if (this.isComplete()) return;
+
+                const indices = new Set(indicesSet);
+
+                for (const idx of Array.from(indices)) {
+                    if (this.solved.has(idx)) {
+                        indices.delete(idx);
+                        data = xorUint8Arrays(data, this.solved.get(idx));
+                    }
+                }
+
+                if (indices.size === 0) return;
+
+                if (indices.size === 1) {
+                    const idx = indices.values().next().value;
+                    this.registerSolved(idx, data);
+                } else {
+                    this.equations.push({ indices, data });
+                }
+            }
+
+            registerSolved(idx, data) {
+                if (this.solved.has(idx)) return;
+
+                // BFS ripple peeling so cascading solves never overwrite each other
+                const pending = [[idx, data]];
+                while (pending.length > 0) {
+                    const [curIdx, curData] = pending.shift();
+                    if (this.solved.has(curIdx)) continue;
+                    this.solved.set(curIdx, curData);
+
+                    const newEquations = [];
+                    for (const eq of this.equations) {
+                        if (eq.indices.has(curIdx)) {
+                            eq.indices.delete(curIdx);
+                            eq.data = xorUint8Arrays(eq.data, curData);
+                        }
+
+                        if (eq.indices.size === 0) {
+                            continue;
+                        } else if (eq.indices.size === 1) {
+                            const solvedIdx = eq.indices.values().next().value;
+                            if (!this.solved.has(solvedIdx)) {
+                                pending.push([solvedIdx, eq.data]);
+                            }
+                        } else {
+                            newEquations.push(eq);
+                        }
+                    }
+
+                    this.equations = newEquations;
+                }
+            }
+
+            getProgress() {
+                return { solved: this.solved.size, total: this.k };
+            }
+        }
+
+        function xorUint8Arrays(a, b) {
+            // Match sender/receiver.py min-length XOR to avoid null-byte corruption on final short chunk
+            const len = Math.min(a.length, b.length);
+            const result = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                result[i] = a[i] ^ b[i];
+            }
+            return result;
+        }
+
+        function base64ToUint8Array(base64) {
+            const binaryString = atob(base64);
+            const bytes = new Uint8Array(binaryString.length);
+            for (let i = 0; i < binaryString.length; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return bytes;
+        }
+
+        function base64StringToBytes(base64String) {
+            const bytes = new Uint8Array(base64String.length);
+            for (let i = 0; i < base64String.length; i++) {
+                bytes[i] = base64String.charCodeAt(i);
+            }
+            return bytes;
+        }
+
+        function uint8ArrayToString(bytes) {
+            let s = '';
+            for (let i = 0; i < bytes.length; i++) {
+                s += String.fromCharCode(bytes[i]);
+            }
+            return s;
+        }
+
+        function tryDecodeFrame(imageData) {
+            const src = imageData.data;
+            const w = imageData.width;
+            const h = imageData.height;
+
+            // Fast path: decode B/W directly in 1 pass (avoids 3x ImageData allocations per frame)
+            try {
+                const direct = jsQR(src, w, h, { inversionAttempts: 'dontInvert' })?.data;
+                if (direct) return direct;
+            } catch (e) {}
+
+            if (!rgbFallbackEnabled) return null;
+
+            // Reusable RGB channel buffers to avoid per-frame GC churn
+            if (!reusableChannels || reusableChannels.len !== src.length) {
+                const rData = new Uint8ClampedArray(src.length);
+                const gData = new Uint8ClampedArray(src.length);
+                const bData = new Uint8ClampedArray(src.length);
+                reusableChannels = {
+                    len: src.length,
+                    rData, gData, bData,
+                    rView32: new Uint32Array(rData.buffer),
+                    gView32: new Uint32Array(gData.buffer),
+                    bView32: new Uint32Array(bData.buffer),
+                };
+            }
+
+            const view32 = new Uint32Array(src.buffer, src.byteOffset, src.byteLength / 4);
+            const { rData, gData, bData, rView32, gView32, bView32 } = reusableChannels;
+            const THRESHOLD = 127;
+            for (let i = 0; i < view32.length; i++) {
+                const pixel = view32[i];
+                rView32[i] = (pixel & 0xFF) < THRESHOLD ? 0xFF000000 : 0xFFFFFFFF;
+                gView32[i] = ((pixel >> 8) & 0xFF) < THRESHOLD ? 0xFF000000 : 0xFFFFFFFF;
+                bView32[i] = ((pixel >> 16) & 0xFF) < THRESHOLD ? 0xFF000000 : 0xFFFFFFFF;
+            }
+
+            for (const buf of [rData, gData, bData]) {
+                try {
+                    const hit = jsQR(buf, w, h, { inversionAttempts: 'dontInvert' })?.data;
+                    if (hit) return hit;
+                } catch (e) {}
+            }
+            return null;
+        }
+
+        function parsePayload(payload) {
+            const parts = payload.split('|');
+            if (parts.length < 6 || parts[0] !== 'F') return null;
+
+            // Payload-first format: F|<base64Payload>|<filename>|<totalK>|<degree>|<indices>
+            return {
+                filename: parts[parts.length - 4],
+                totalK: parseInt(parts[parts.length - 3], 10),
+                degree: parseInt(parts[parts.length - 2], 10),
+                indices: new Set(parts[parts.length - 1].split(',').map(Number)),
+                payload: parts.slice(1, -4).join('|').replace(/\x01/g, '|')
+            };
+        }
+
+        function updateHUD() {
+            if (!solver) {
+                hud.textContent = 'Fountain Solver: 0 / 0 (0%)';
+                return;
+            }
+            const { solved, total } = solver.getProgress();
+            const pct = total > 0 ? Math.round((solved / total) * 100) : 0;
+            hud.textContent = `Fountain Solver: ${solved} / ${total} (${pct}%)`;
+        }
+
+        function showStatus(msg, isSuccess = false) {
+            status.textContent = msg;
+            status.style.display = 'block';
+            if (isSuccess) {
+                status.classList.add('success');
+            } else {
+                status.classList.remove('success');
+            }
+        }
+
+        function hideStatus() {
+            status.style.display = 'none';
+            status.classList.remove('success');
+        }
+
+        async function startScanner() {
+            try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    throw new Error('Camera API not supported. Use HTTPS or localhost.');
+                }
+
+                // Assign to outer `stream` so completeTransfer() properly releases the camera
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: {
+                            facingMode: { ideal: "environment" },
+                            width: { min: 1280, ideal: 1920 },
+                            height: { min: 720, ideal: 1080 },
+                            frameRate: { ideal: 30, min: 15 }
+                        },
+                        audio: false
+                    });
+                } catch (err) {
+                    console.warn('High-resolution constraints failed, falling back to default', err);
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: { facingMode: "environment" }
+                    });
+                }
+                video.srcObject = stream;
+
+                await new Promise((resolve, reject) => {
+                    video.onloadedmetadata = () => {
+                        roiSize = Math.floor(Math.min(video.videoWidth, video.videoHeight) * 0.8);
+                        roiSx = Math.floor((video.videoWidth - roiSize) / 2);
+                        roiSy = Math.floor((video.videoHeight - roiSize) / 2);
+                        canvas.width = roiSize;
+                        canvas.height = roiSize;
+                        resolve();
+                    };
+                    video.onerror = reject;
+                });
+
+                await video.play();
+
+                startScreen.style.display = 'none';
+                videoContainer.style.display = 'block';
+                hud.style.display = 'block';
+                restartBtn.style.display = 'none';
+                hideStatus();
+                isRunning = true;
+
+                tick();
+            } catch (err) {
+                showStatus('Camera error: ' + err.message);
+            }
+        }
+
+        function tick() {
+            if (!isRunning) return;
+
+            if (video.readyState === video.HAVE_ENOUGH_DATA && roiSize > 0) {
+                // Draw only the ROI directly without polluting decode pixels with HUD strokes
+                ctx.drawImage(video, roiSx, roiSy, roiSize, roiSize, 0, 0, roiSize, roiSize);
+
+                try {
+                    const imgData = ctx.getImageData(0, 0, roiSize, roiSize);
+                    const payload = tryDecodeFrame(imgData);
+
+                    if (payload) {
+                        const trimmed = payload.trim();
+                        if (trimmed.startsWith('F|')) {
+                            handlePacket(trimmed);
+                        }
+                    }
+                } catch (e) {
+                    // jsQR can throw on malformed frames
+                }
+
+                updateHUD();
+            }
+
+            animFrameId = requestAnimationFrame(tick);
+        }
+
+        function handlePacket(payload) {
+            const parsed = parsePayload(payload);
+            if (!parsed) return;
+
+            if (!solver) {
+                totalK = parsed.totalK;
+                filename = parsed.filename;
+                solver = new FountainSolver(totalK);
+            }
+
+            if (parsed.totalK !== totalK || parsed.filename !== filename) return;
+
+            // Store all packets as raw base64 bytes; decode once during assembly.
+            const data = base64StringToBytes(parsed.payload);
+            solver.addPacket(parsed.indices, data);
+
+            if (solver.isComplete()) {
+                completeTransfer();
+            }
+        }
+
+        function completeTransfer() {
+            isRunning = false;
+            if (animFrameId) {
+                cancelAnimationFrame(animFrameId);
+                animFrameId = null;
+            }
+
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                stream = null;
+            }
+
+            try {
+                const chunks = [];
+                for (let i = 0; i < totalK; i++) {
+                    const bytes = solver.solved.get(i);
+                    if (!bytes) throw new Error('Missing chunk ' + i);
+                    chunks.push(uint8ArrayToString(bytes));
+                }
+                const fullB64 = chunks.join('');
+                const compressedBytes = base64ToUint8Array(fullB64);
+                const decompressed = fflate.unzlibSync(compressedBytes);
+
+                const blob = new Blob([decompressed], { type: 'application/octet-stream' });
+                const url = URL.createObjectURL(blob);
+
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                a.style.display = 'none';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+
+                showStatus('Transfer Complete! Saved: ' + filename, true);
+                restartBtn.style.display = 'inline-block';
+            } catch (e) {
+                showStatus('Assembly error: ' + e.message);
+            }
+        }
+
+        function resetScanner() {
+            solver = null;
+            totalK = 0;
+            filename = 'downloaded_file';
+            hideStatus();
+            restartBtn.style.display = 'none';
+            hud.textContent = 'Fountain Solver: 0 / 0 (0%)';
+            isRunning = true;
+            tick();
+        }
+
+        startBtn.addEventListener('click', startScanner);
+        restartBtn.addEventListener('click', resetScanner);
+    </script>
+</body>
+</html>
